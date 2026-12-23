@@ -256,6 +256,67 @@ width: 80%;
 background: var(--aqua-dim);
 }
 
+/* ── PLAYLIST (one player + scrolling track list) ── */
+.playlist-list {
+list-style: none;
+margin: 0;
+padding: 0;
+position: relative;
+max-height: 235px;
+overflow-y: auto;
+background: rgba(0,0,0,0.55);
+border: 1px solid var(--aqua-border);
+border-top: none;
+backdrop-filter: blur(6px);
+scrollbar-width: thin;
+scrollbar-color: var(--aqua-dim) transparent;
+}
+.playlist-list::-webkit-scrollbar { width: 6px; }
+.playlist-list::-webkit-scrollbar-track { background: transparent; }
+.playlist-list::-webkit-scrollbar-thumb { background: var(--aqua-dim); }
+.playlist-list li + li .pl-item { border-top: 1px solid var(--aqua-faint); }
+.pl-item {
+display: flex;
+align-items: center;
+gap: 14px;
+width: 100%;
+min-height: 47px;
+padding: 0 16px;
+background: transparent;
+border: none;
+box-shadow: inset 2px 0 0 transparent;
+color: var(--aqua-dim);
+font: inherit;
+font-size: 15px;
+letter-spacing: 1px;
+text-align: left;
+cursor: pointer;
+transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+.pl-item:hover { background: var(--aqua-faint); color: var(--aqua); }
+.pl-item.active {
+background: rgba(102,205,170,0.12);
+color: var(--aqua);
+box-shadow: inset 2px 0 0 var(--aqua);
+}
+.pl-item.is-error { opacity: 0.45; text-decoration: line-through; }
+.pl-num {
+width: 18px;
+flex-shrink: 0;
+text-align: right;
+font-size: 11px;
+letter-spacing: 2px;
+font-variant-numeric: tabular-nums;
+opacity: 0.75;
+}
+.pl-name {
+flex: 1;
+min-width: 0;
+overflow: hidden;
+text-overflow: ellipsis;
+white-space: nowrap;
+}
+
 /* ── CURRENT PROJECT ── */
 #current-project {
 --aqua: #4ea8ff;
@@ -573,6 +634,8 @@ h2 { margin-bottom: 28px; }
 .holo-scrubber-wrap { order: 2; flex-basis: calc(100% - 50px); }
 .holo-waveform { height: 48px; }
 .track-title { font-size: 15px; }
+.playlist-list { max-height: 205px; }
+.pl-item { padding: 0 12px; gap: 12px; font-size: 14px; }
 
 #kofiframe { width: 100%; }
 .support-embed-wrap { width: 100%; }
@@ -809,10 +872,10 @@ const direct = u => {
   } catch (e) { return u; }
 };
 
-function buildTrack(t) {
-  const el = document.createElement('div');
-  el.className = 'track';
-  el.innerHTML = `
+function buildPlaylist(tracks) {
+  const root = document.createElement('div');
+  root.className = 'playlist';
+  root.innerHTML = `
     <div class="track-header"><p class="track-title"></p></div>
     <div class="holo-player">
       <button class="holo-btn play-btn" aria-label="Play">${playIcon}</button>
@@ -824,13 +887,27 @@ function buildTrack(t) {
         <svg viewBox="0 0 16 16"><path d="M3 5H0v6h3l5 4V1L3 5zm10.5 3a4.5 4.5 0 0 0-3-4.24v8.48A4.5 4.5 0 0 0 13.5 8z"/></svg>
         <div class="holo-vol-bar"><div class="holo-vol-fill"></div></div>
       </div>
-    </div>`;
-  el.querySelector('.track-title').textContent = t.title || 'Untitled';
-  return el;
+    </div>
+    <ul class="playlist-list"></ul>`;
+  const list = root.querySelector('.playlist-list');
+  tracks.forEach((t, i) => {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'pl-item';
+    b.innerHTML = '<span class="pl-num"></span><span class="pl-name"></span>';
+    b.querySelector('.pl-num').textContent = i + 1;
+    b.querySelector('.pl-name').textContent = t.title || 'Untitled';
+    li.appendChild(b);
+    list.appendChild(li);
+  });
+  if (tracks.length < 2) list.hidden = true;
+  return root;
 }
 
-async function initPlayer(player, src) {
-  const audio = new Audio(src);
+function initPlaylist(root, tracks) {
+  const player = root.querySelector('.holo-player');
+  const title = root.querySelector('.track-title');
   const btn = player.querySelector('.play-btn');
   const waveWrap = player.querySelector('.holo-waveform');
   const canvas = waveWrap.querySelector('canvas');
@@ -839,45 +916,89 @@ async function initPlayer(player, src) {
   const total = player.querySelector('.time-total');
   const volBar = player.querySelector('.holo-vol-bar');
   const volFill = player.querySelector('.holo-vol-fill');
+  const items = [...root.querySelectorAll('.pl-item')];
+
+  const audio = new Audio();
+  audio.preload = 'metadata';
   audio.volume = 0.8;
   player._audio = audio;
 
-  let peaks = new Array(BAR_COUNT).fill(0.15);
-  drawWaveform(canvas, peaks, 0);
+  const flat = () => new Array(BAR_COUNT).fill(0.15);
+  const peaksCache = new Map();   // waveforms are only built for tracks you actually select
+  let peaks = flat(), index = -1, token = 0;
+
+  const progress = () => audio.duration ? audio.currentTime / audio.duration : 0;
+  const paint = p => {
+    playhead.style.left = (p * 100) + '%';
+    drawWaveform(canvas, peaks, p);
+  };
+  const play = () => {
+    const pr = audio.play();
+    if (pr && pr.catch) pr.catch(() => { btn.innerHTML = playIcon; });
+  };
+  const keepInView = el => {
+    const list = el.closest('.playlist-list');
+    const top = el.offsetTop, bottom = top + el.offsetHeight;
+    if (top < list.scrollTop) list.scrollTo({ top, behavior: 'smooth' });
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTo({ top: bottom - list.clientHeight, behavior: 'smooth' });
+  };
+
+  async function select(i, autoplay) {
+    index = i;
+    const t = tracks[i], mine = ++token, src = direct(t.url);
+    items.forEach((el, n) => {
+      el.classList.toggle('active', n === i);
+      if (n === i) { el.classList.remove('is-error'); el.setAttribute('aria-current', 'true'); }
+      else el.removeAttribute('aria-current');
+    });
+    title.textContent = t.title || 'Untitled';
+    audio.src = src;
+    cur.textContent = '0:00';
+    total.textContent = '--:--';
+    btn.innerHTML = playIcon;
+    peaks = peaksCache.get(t.url) || flat();
+    paint(0);
+    keepInView(items[i]);
+    if (autoplay) play();
+    if (!peaksCache.has(t.url)) {
+      try {
+        const p = await loadWaveform(src);
+        peaksCache.set(t.url, p);
+        if (mine === token) { peaks = p; paint(progress()); }
+      } catch (e) {}
+    }
+  }
 
   audio.addEventListener('loadedmetadata', () => { total.textContent = fmt(audio.duration); });
   audio.addEventListener('timeupdate', () => {
-    const p = audio.duration ? audio.currentTime / audio.duration : 0;
     cur.textContent = fmt(audio.currentTime);
-    playhead.style.left = (p * 100) + '%';
-    drawWaveform(canvas, peaks, p);
+    paint(progress());
   });
+  audio.addEventListener('play', () => { btn.innerHTML = pauseIcon; });
+  audio.addEventListener('pause', () => { btn.innerHTML = playIcon; });
   audio.addEventListener('ended', () => {
+    // play on through the list; after the last track, go back to the first one, paused
+    if (index < tracks.length - 1) select(index + 1, true);
+    else select(0, false);
+  });
+  audio.addEventListener('error', () => {
+    if (items[index]) items[index].classList.add('is-error');
     btn.innerHTML = playIcon;
-    playhead.style.left = '0%';
-    drawWaveform(canvas, peaks, 0);
   });
 
-  btn.addEventListener('click', () => {
-    if (audio.paused) {
-      document.querySelectorAll('.holo-player').forEach(p => {
-        if (p !== player && p._audio) { p._audio.pause(); p.querySelector('.play-btn').innerHTML = playIcon; }
-      });
-      audio.play();
-      btn.innerHTML = pauseIcon;
-    } else {
-      audio.pause();
-      btn.innerHTML = playIcon;
-    }
-  });
+  btn.addEventListener('click', () => { audio.paused ? play() : audio.pause(); });
+
+  items.forEach((el, i) => el.addEventListener('click', () => {
+    if (i === index) { audio.paused ? play() : audio.pause(); }
+    else select(i, true);
+  }));
 
   waveWrap.addEventListener('click', e => {
     if (!audio.duration) return;
     const rect = waveWrap.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     audio.currentTime = pct * audio.duration;
-    drawWaveform(canvas, peaks, pct);
-    playhead.style.left = (pct * 100) + '%';
+    paint(pct);
   });
 
   volBar.addEventListener('click', e => {
@@ -887,15 +1008,9 @@ async function initPlayer(player, src) {
     volFill.style.width = (pct * 100) + '%';
   });
 
-  window.addEventListener('resize', () => {
-    const p = audio.duration ? audio.currentTime / audio.duration : 0;
-    drawWaveform(canvas, peaks, p);
-  });
+  window.addEventListener('resize', () => paint(progress()));
 
-  try {
-    peaks = await loadWaveform(src);
-    drawWaveform(canvas, peaks, 0);
-  } catch (e) {}
+  select(0, false);
 }
 
 async function loadTracks() {
@@ -910,9 +1025,10 @@ async function loadTracks() {
     mount.textContent = 'Couldn’t load the track list.';
     return;
   }
-  const els = tracks.map(buildTrack);
-  mount.replaceWith(...els);
-  els.forEach((el, i) => initPlayer(el.querySelector('.holo-player'), direct(tracks[i].url)));
+  if (!tracks.length) { mount.remove(); return; }
+  const root = buildPlaylist(tracks);
+  mount.replaceWith(root);
+  initPlaylist(root, tracks);
 }
 loadTracks();
 </script>
